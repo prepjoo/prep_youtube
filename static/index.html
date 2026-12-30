@@ -21,13 +21,25 @@
     <form id="form">
       <div><label for="url">유튜브 링크</label>
         <input id="url" type="text" inputmode="url" autocomplete="off" placeholder="https://www.youtube.com/watch?v=…"></div>
-      <div><label for="raw">스크립트 (링크만으로 안 될 때)</label>
-        <textarea id="raw" rows="1" placeholder="비워 두면 링크에서 자막을 가져옵니다"></textarea></div>
+      <div><label for="raw">자막 붙여넣기</label>
+        <textarea id="raw" rows="1" placeholder="유튜브의 ‘스크립트 표시’에서 복사한 글"></textarea></div>
       <button type="submit" id="go">구조화하기</button>
     </form>
     <p id="msg" role="status" aria-live="polite" hidden></p>
   </div>
 </header>
+
+<section id="login" class="wrap" hidden>
+  <form id="loginForm">
+    <div><label for="pw">비밀번호</label><input id="pw" type="password" autocomplete="current-password"></div>
+    <button type="submit" class="yellow">들어가기</button>
+  </form>
+</section>
+<section id="setup" class="wrap" hidden>
+  <h2>설정이 조금 남았습니다</h2>
+  <p>Vercel의 이 프로젝트에서 Settings, Environment Variables로 가서 아래 이름으로 값을 넣고, Deployments에서 다시 배포(Redeploy)해 주세요.</p>
+  <ul id="missing"></ul>
+</section>
 
 <nav id="tabs" aria-label="결과 창">
   <button type="button" data-tab="script">스크립트</button>
@@ -35,14 +47,14 @@
   <button type="button" data-tab="summary">전체 요약</button>
 </nav>
 
-<div class="body wrap">
+<div class="body wrap" id="app">
   <aside data-panel="list" aria-label="보관함">
     <h2>보관함</h2>
     <input id="find" type="search" aria-label="제목 검색" placeholder="제목 검색">
     <ul id="list"></ul>
   </aside>
   <main>
-    <div id="now" hidden><h2 id="title"></h2><a id="link" target="_blank" rel="noopener"></a></div>
+    <div id="now" hidden><div class="name"><h2 id="title"></h2><button type="button" id="rename">제목 고치기</button></div><a id="link" target="_blank" rel="noopener"></a></div>
     <div class="two">
       <section data-panel="script" aria-labelledby="h1s"><div class="head"><h2 id="h1s">완전한 스크립트</h2></div><div class="out" id="script" tabindex="0"></div></section>
       <section data-panel="paragraphs" aria-labelledby="h2s"><div class="head"><h2 id="h2s">문단별 구조화</h2></div><div class="out" id="paragraphs" tabindex="0"></div></section>

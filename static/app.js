@@ -2,9 +2,9 @@
 const $ = (id) => document.getElementById(id);
 const STEPS = ['script', 'paragraphs', 'summary'];
 const NAMES = { script: '완전한 스크립트', paragraphs: '문단별 구조화', summary: '전체 요약' };
-const EMPTY = { script: '링크나 스크립트를 넣고 ‘구조화하기’를 누르세요.', paragraphs: '문단마다 맞는 형식을 골라 여기에 보여 줍니다.', summary: '전체를 한 단락으로 요약해 여기에 보여 줍니다.' };
+const EMPTY = { script: '자막을 붙여넣고 ‘구조화하기’를 누르세요.', paragraphs: '문단마다 맞는 형식을 골라 여기에 보여 줍니다.', summary: '전체를 한 단락으로 요약해 여기에 보여 줍니다.' };
 const FORMS = { PREP: '프렙', AWHA: '아하', CRIB: '크립' };
-let item = null, items = [], working = '', sound = true, audio = null;
+let local = false, item = null, items = [], working = '', sound = true, audio = null;
 try { sound = localStorage.getItem('sound') !== 'off'; } catch (e) {}
 
 // 글자는 모두 textContent로 넣습니다. (자막에 태그가 있어도 실행되지 않음)
@@ -20,11 +20,42 @@ const dot = (r) => el('b', 'n' + r.num, String(r.num)); // 번호 색: 1 빨강,
 async function api(path, method = 'GET', body) {
   let r;
   try {
-    r = await fetch('/api/items' + path, { method, headers: { 'X-Prep': '1', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
-  } catch (e) { throw new Error('프로그램이 꺼져 있습니다. 다시 실행한 뒤 새로고침해 주세요.'); }
+    r = await fetch('/api/' + path, { method, headers: { 'X-Prep': '1', 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+  } catch (e) { throw new Error(local ? '프로그램이 꺼져 있습니다. 다시 실행한 뒤 새로고침해 주세요.' : '연결하지 못했습니다. 인터넷을 확인하고 다시 해 주세요.'); }
   const data = await r.json().catch(() => ({}));
+  if (data.login) lock(true);
+  if (r.status === 504) throw new Error('시간이 너무 오래 걸려 멈췄습니다. 재실행해 주세요.');
   if (!r.ok) throw new Error(data.error || '처리하지 못했습니다. 다시 해 주세요.');
   return data;
+}
+
+// ---------- 보관함: 내 컴퓨터면 서버에, 웹이면 이 브라우저에 ----------
+const KEY = 'prep-items';
+function readAll() {
+  try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { return []; }
+}
+function writeAll(list) {
+  try { localStorage.setItem(KEY, JSON.stringify(list)); }
+  catch (e) { throw new Error('이 브라우저의 보관함이 찼거나 저장이 막혀 있습니다. 결과를 내보낸 뒤 오래된 기록을 지워 주세요.'); }
+}
+const store = {
+  list: async () => (local ? (await api('items')).items : readAll().sort((a, b) => b.id - a.id)),
+  get: async (id) => {
+    if (local) return api('items/' + id);
+    const found = readAll().find((x) => x.id === id);
+    if (!found) throw new Error('보관함에서 이 기록을 찾을 수 없습니다.');
+    return found;
+  },
+  save: async (it) => {
+    if (local) { it.id = (await api('items', 'PUT', it)).id; return; }
+    it.id = it.id || Date.now();
+    writeAll([...readAll().filter((x) => x.id !== it.id), it]);
+  },
+  remove: async (id) => (local ? api('items/' + id, 'DELETE') : writeAll(readAll().filter((x) => x.id !== id))),
+};
+function now() {
+  const d = new Date(), z = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`;
 }
 
 function say(text, bad) {
@@ -130,7 +161,7 @@ function draw() {
     b.disabled = act === 'run' ? !!working || !item || (step !== 'script' && !item.script) : !item || !item[step] || working === step;
     if (act === 'run') b.textContent = working === step ? '만드는 중…' : '재실행';
   }
-  $('go').disabled = !!working;
+  $('go').disabled = $('rename').disabled = !!working;
   $('go').textContent = working ? '만드는 중…' : '구조화하기';
   drawList();
 }
@@ -156,19 +187,27 @@ function tab(name) {
 }
 
 // ---------- 동작 ----------
-async function refresh() {
-  const r = await api('');
-  items = r.items;
-  if (!r.hasKey) say('Claude API 키가 없습니다. 프로그램을 끄고 다시 켜서 키를 입력해 주세요.', true);
-}
+async function refresh() { items = await store.list(); }
 async function open(id) {
-  try { item = await api('/' + id); say(''); if (document.body.dataset.tab === 'list') tab('paragraphs'); draw(); }
+  try { item = await store.get(id); say(''); if (document.body.dataset.tab === 'list') tab('paragraphs'); draw(); }
   catch (e) { say(e.message, true); }
 }
 async function remove(x) {
   if (!confirm(`‘${x.title}’ 기록을 지울까요? 되돌릴 수 없습니다.`)) return;
-  try { await api('/' + x.id, 'DELETE'); if (item && item.id === x.id) item = null; await refresh(); draw(); }
+  try { await store.remove(x.id); if (item && item.id === x.id) item = null; await refresh(); draw(); }
   catch (e) { say(e.message, true); }
+}
+// 긴 글은 서버가 조각으로 나누고, 여기서 한 조각씩 차례로 부릅니다.
+async function make(step) {
+  let out = [], parts = 1;
+  for (let part = 0; part < parts; part++) {
+    say(`${NAMES[step]} 만드는 중… (${STEPS.indexOf(step) + 1}/3단계${parts > 1 ? `, ${parts}조각 가운데 ${part + 1}번째` : ''})`);
+    const r = await api('run/' + step, 'POST', step === 'script' ? { raw: item.raw, part } : { script: item.script, part });
+    parts = r.parts;
+    out = step === 'summary' ? r.result : out.concat(r.result);
+  }
+  if (step === 'script' && !out.length) throw new Error('정리할 내용을 찾지 못했습니다. 자막을 확인해 주세요.');
+  return out;
 }
 async function run(steps) {
   // 스크립트를 다시 만들면 뒤의 구조화도 새 내용으로 이어서 만듭니다.
@@ -176,16 +215,17 @@ async function run(steps) {
   try {
     for (const step of steps) {
       working = step;
-      say(`${NAMES[step]} 만드는 중… (${STEPS.indexOf(step) + 1}/3단계)`);
       draw();
-      item = await api(`/${item.id}/${step}`, 'POST');
+      const made = await make(step);
+      const next = { ...item, [step]: made };
+      if (step === 'script') { next.paragraphs = null; next.summary = null; if (next.title === '제목 없음') next.title = made[0].title; }
+      item = next;
+      await store.save(item);
     }
     say('완료했습니다.');
   } catch (e) { say(e.message, true); }
   working = '';
-  const bad = $('msg').className === 'bad';
   await refresh().catch(() => {});
-  if (bad) { try { item = await api('/' + item.id); } catch (e) {} }
   draw();
   ding();
 }
@@ -195,18 +235,54 @@ $('form').onsubmit = async (e) => {
   wakeAudio();
   const prev = item;
   item = null; working = 'load'; draw();
-  say($('raw').value.trim() ? '저장하는 중…' : '유튜브에서 제목과 자막을 가져오는 중…');
+  say($('raw').value.trim() ? '준비하는 중…' : '유튜브에서 자막을 가져오는 중…');
   try {
-    item = await api('', 'POST', { url: $('url').value, script: $('raw').value });
+    const p = await api('prepare', 'POST', { url: $('url').value, script: $('raw').value });
+    const it = { created: now(), url: p.url, title: p.title || '제목 없음', raw: p.raw, script: null, paragraphs: null, summary: null };
+    await store.save(it);
+    item = it;
     $('url').value = ''; $('raw').value = '';
   } catch (err) { item = prev; working = ''; draw(); say(err.message, true); ding(); return; }
   if (document.body.dataset.tab === 'list') tab('paragraphs');
   await run(['script']);
+};
+$('rename').onclick = async () => {
+  const name = (prompt('영상 제목', item.title) || '').trim();
+  if (!name || working) return;
+  try { item = { ...item, title: name }; await store.save(item); await refresh(); draw(); }
+  catch (e) { say(e.message, true); }
 };
 $('sound').onclick = () => { sound = !sound; try { localStorage.setItem('sound', sound ? 'on' : 'off'); } catch (e) {} showSound(); wakeAudio(); ding(); };
 function showSound() { $('sound').textContent = sound ? '완료 종소리 켜짐' : '완료 종소리 꺼짐'; $('sound').setAttribute('aria-pressed', sound); }
 $('find').oninput = drawList;
 $('toList').onclick = () => tab('list');
 for (const b of $('tabs').children) b.onclick = () => tab(b.dataset.tab);
+
+// ---------- 시작 ----------
+function lock(ask) {
+  document.body.classList.toggle('locked', ask);
+  $('login').hidden = !ask;
+}
+async function start() {
+  const s = await api('status');
+  local = s.local;
+  if (s.missing.length && !local) {
+    lock(true); $('login').hidden = true; $('setup').hidden = false;
+    const HELP = { ANTHROPIC_API_KEY: 'Claude Platform에서 만든 API 키', APP_PASSWORD: '이 웹앱에 들어올 때 쓸 비밀번호. 열두 글자 이상' };
+    $('missing').replaceChildren(...s.missing.map((m) => el('li', '', el('strong', '', m), ' · ' + HELP[m])));
+    return;
+  }
+  if (!s.loggedIn) { lock(true); $('pw').focus(); return; }
+  lock(false);
+  await refresh();
+  if (items[0] && !item) await open(items[0].id);
+  draw();
+  if (s.missing.length) say('Claude API 키가 없습니다. 프로그램을 끄고 다시 켜서 키를 입력해 주세요.', true);
+}
+$('loginForm').onsubmit = async (e) => {
+  e.preventDefault();
+  try { await api('login', 'POST', { password: $('pw').value }); $('pw').value = ''; say(''); await start(); }
+  catch (err) { say(err.message, true); }
+};
 showSound(); tab('paragraphs'); draw();
-refresh().then(() => { if (items[0]) return open(items[0].id); }).then(draw).catch((e) => say(e.message, true));
+start().catch((e) => say(e.message, true));

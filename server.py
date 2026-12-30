@@ -1,13 +1,19 @@
-"""스크립트 구조화 웹앱 서버. 내 컴퓨터(127.0.0.1)에서만 열립니다."""
+"""스크립트 구조화 웹앱 서버.
+
+내 컴퓨터: python server.py 로 켜면 127.0.0.1에서만 열리고, 보관함은 data 폴더에 저장합니다.
+웹(Vercel): app을 불러다 씁니다. APP_PASSWORD로 잠그고, 보관함은 쓰는 사람의 브라우저에 저장합니다.
+"""
+import hashlib
+import hmac
 import json
 import os
 import re
 import sqlite3
 import sys
 import threading
+import time
 import webbrowser
 from contextlib import closing
-from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -20,11 +26,16 @@ ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PREP_DATA_DIR", ROOT / "data"))
 ENV = ROOT / ".env"
 PORT = 5050
-CHUNK = 24000  # 긴 스크립트를 나누어 정리하는 단위(글자)
+CHUNK = 6000  # 한 번에 정리하는 글자 수. Vercel의 제한 시간 5분을 넘지 않게 나눕니다.
+BATCH = 6  # 한 번에 구조화하는 문단 수
+MIN_PASSWORD = 12
+COOKIE = "prep_login"
 FORMS = json.loads((ROOT / "frameworks.json").read_text(encoding="utf-8"))
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
-app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024
+app.config["LOCAL"] = False  # 아래에서 직접 켤 때만 True. 모르면 잠그는 쪽을 따릅니다.
+app.json.ensure_ascii = False
 
 
 class UserError(Exception):
@@ -41,7 +52,26 @@ def load_env():
 
 
 def has_key():
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    return bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
+
+
+def missing_settings():
+    out = [] if has_key() else ["ANTHROPIC_API_KEY"]
+    if not app.config["LOCAL"] and len(os.environ.get("APP_PASSWORD", "")) < MIN_PASSWORD:
+        out.append("APP_PASSWORD")
+    return out
+
+
+def login_token():
+    """비밀번호나 API 키가 바뀌면 이전 로그인은 모두 풀립니다."""
+    secret = os.environ.get("APP_PASSWORD", "") + "|" + os.environ.get("ANTHROPIC_API_KEY", "")
+    return hmac.new(secret.encode(), b"prep-login-v1", hashlib.sha256).hexdigest()
+
+
+def logged_in():
+    if app.config["LOCAL"]:
+        return True
+    return not missing_settings() and hmac.compare_digest(request.cookies.get(COOKIE, "").encode(), login_token().encode())
 
 
 # ---------- 보관함 ----------
@@ -68,11 +98,8 @@ def get_item(item_id):
     return item
 
 
-def save(item_id, **cols):
-    sets = ", ".join(f"{k}=?" for k in cols)
-    vals = [json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v for v in cols.values()]
-    with closing(db()) as con, con:
-        con.execute(f"UPDATE items SET {sets} WHERE id=?", (*vals, item_id))
+def dump(value):
+    return json.dumps(value, ensure_ascii=False) if value else None
 
 
 # ---------- 유튜브 ----------
@@ -209,7 +236,7 @@ def form_guide():
 
 def ask(prompt, schema):
     if not has_key():
-        raise UserError("Claude API 키가 없습니다. 프로그램을 끄고 다시 켜서 키를 입력해 주세요.")
+        raise UserError("Claude API 키가 없습니다.")
     try:
         with anthropic.Anthropic().messages.stream(
             model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-6"),
@@ -220,7 +247,8 @@ def ask(prompt, schema):
         ) as stream:
             msg = stream.get_final_message()
     except anthropic.AuthenticationError:
-        raise UserError("Claude API 키가 맞지 않습니다. .env 파일의 키를 확인해 주세요.")
+        where = ".env 파일" if app.config["LOCAL"] else "Vercel 설정"
+        raise UserError(f"Claude API 키가 맞지 않습니다. {where}의 ANTHROPIC_API_KEY를 확인해 주세요.")
     except anthropic.RateLimitError:
         raise UserError("Claude API 사용 한도에 닿았습니다. 잠시 뒤 재실행해 주세요.")
     except anthropic.APIConnectionError:
@@ -238,7 +266,7 @@ def ask(prompt, schema):
 
 
 def split_raw(raw):
-    """줄 경계에서 CHUNK 글자 이하로 나눕니다. 한 줄이 더 길면 강제로 자릅니다."""
+    """CHUNK 글자 이하로 나눕니다. 되도록 문장이 끝난 줄에서 자릅니다."""
     chunks, cur = [], ""
     for line in raw.splitlines():
         while len(line) > CHUNK:
@@ -252,29 +280,36 @@ def split_raw(raw):
             cur = line
         else:
             cur = f"{cur}\n{line}" if cur else line
+            if len(cur) > CHUNK * 0.7 and line.rstrip().endswith((".", "?", "!")):
+                chunks.append(cur)
+                cur = ""
     if cur.strip():
         chunks.append(cur)
     return chunks
 
 
-def make_script(raw):
-    out, chunks = [], split_raw(raw)
-    for i, chunk in enumerate(chunks):
-        where = f"긴 스크립트의 {len(chunks)}개 중 {i + 1}번째 부분입니다. 이 부분만 정리하세요.\n" if len(chunks) > 1 else ""
-        out += ask(
-            where + "아래 자막을 읽기 좋은 완전한 스크립트로 바꾸세요.\n"
-            "- 줄 번호, 시간 표시, [음악] 같은 소리 표시를 지웁니다.\n"
-            "- 끊긴 문장을 잇고 띄어쓰기, 문장부호, 문맥상 분명한 자막 오류를 고칩니다.\n"
-            "- 요약하거나 내용을 빼지 않습니다. 말한 내용은 모두 남깁니다. 한국어가 아니면 한국어로 옮깁니다.\n"
-            "- 주제가 바뀌는 곳에서 문단을 나눕니다. 챕터가 있으면 참고합니다.\n"
-            "- title: 짧은 소제목(번호 없이). time: 문단이 시작하는 시각(예: 4:34, 모르면 빈 문자열). text: 본문.\n"
-            "- flag: 숫자가 서로 다르거나 자막 오류인데 확신할 수 없는 곳을 한 문장으로 적고, 없으면 빈 문자열.\n\n"
-            f"<script>\n{chunk}\n</script>",
-            S_SCRIPT,
-        )["paragraphs"]
-    if not out:
+def make_script(raw, part):
+    """긴 스크립트의 part번째 조각만 정리합니다. (전체 조각 수도 함께 돌려줌)"""
+    chunks = split_raw(raw)
+    if not 0 <= part < len(chunks):
         raise UserError("정리할 내용을 찾지 못했습니다. 스크립트를 확인해 주세요.")
-    return out
+    where = ""
+    if len(chunks) > 1:
+        where = f"긴 스크립트를 {len(chunks)}조각으로 나눈 것 가운데 {part + 1}번째입니다. <script> 안의 이 조각만 정리하세요.\n"
+        if part:
+            where += f"바로 앞의 말(이해하는 데만 쓰고 결과에 넣지 않음): <before>{chunks[part - 1][-300:]}</before>\n"
+    out = ask(
+        where + "아래 자막을 읽기 좋은 완전한 스크립트로 바꾸세요.\n"
+        "- 줄 번호, 시간 표시, [음악] 같은 소리 표시를 지웁니다.\n"
+        "- 끊긴 문장을 잇고 띄어쓰기, 문장부호, 문맥상 분명한 자막 오류를 고칩니다.\n"
+        "- 요약하거나 내용을 빼지 않습니다. 말한 내용은 모두 남깁니다. 한국어가 아니면 한국어로 옮깁니다.\n"
+        "- 주제가 바뀌는 곳에서 문단을 나눕니다. 챕터가 있으면 참고합니다.\n"
+        "- title: 짧은 소제목(번호 없이). time: 문단이 시작하는 시각(예: 4:34, 모르면 빈 문자열). text: 본문.\n"
+        "- flag: 숫자가 서로 다르거나 자막 오류인데 확신할 수 없는 곳을 한 문장으로 적고, 없으면 빈 문자열.\n\n"
+        f"<script>\n{chunks[part]}\n</script>",
+        S_SCRIPT,
+    )["paragraphs"]
+    return out, len(chunks)
 
 
 def rows_of(form, r):
@@ -318,13 +353,18 @@ def make_summary(script):
 
 
 # ---------- 주소 ----------
+OPEN = {"index", "static", "status", "login"}  # 로그인 없이 열리는 곳
+
+
 @app.before_request
-def local_only():
-    """다른 웹사이트가 이 서버를 몰래 부르지 못하게 합니다."""
-    if request.host.split(":")[0] not in ("127.0.0.1", "localhost"):
+def guard():
+    if app.config["LOCAL"] and request.host.split(":")[0] not in ("127.0.0.1", "localhost"):
+        return jsonify(error="내 컴퓨터에서만 열 수 있습니다."), 403
+    # 다른 웹사이트가 이 서버를 몰래 부르지 못하게 합니다.
+    if request.method not in ("GET", "HEAD") and request.headers.get("X-Prep") != "1":
         return jsonify(error="허용되지 않은 접근입니다."), 403
-    if request.method != "GET" and request.headers.get("X-Prep") != "1":
-        return jsonify(error="허용되지 않은 접근입니다."), 403
+    if request.endpoint not in OPEN and not logged_in():
+        return jsonify(error="비밀번호를 다시 넣어 주세요.", login=True), 401
 
 
 @app.errorhandler(UserError)
@@ -332,38 +372,104 @@ def user_error(e):
     return jsonify(error=str(e)), 400
 
 
+def body_json():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise UserError("보낸 내용을 읽지 못했습니다.")
+    return data
+
+
+def body_script(data):
+    script = data.get("script")
+    ok = isinstance(script, list) and script and all(
+        isinstance(p, dict) and isinstance(p.get("title"), str) and isinstance(p.get("text"), str) for p in script
+    )
+    if not ok:
+        raise UserError("먼저 완전한 스크립트를 만들어 주세요.")
+    return script
+
+
+def body_int(data, key):
+    value = data.get(key, 0)
+    if not isinstance(value, int) or value < 0:
+        raise UserError("보낸 내용을 읽지 못했습니다.")
+    return value
+
+
 @app.get("/")
 def index():
     return app.send_static_file("index.html")
 
 
-@app.get("/api/items")
-def list_items():
-    with closing(db()) as con:
-        rows = con.execute("SELECT id, created, url, title FROM items ORDER BY id DESC").fetchall()
-    return jsonify(items=[dict(r) for r in rows], hasKey=has_key())
+@app.get("/api/status")
+def status():
+    return jsonify(local=app.config["LOCAL"], missing=missing_settings(), loggedIn=logged_in())
 
 
-@app.post("/api/items")
-def create_item():
-    body = request.get_json()
-    url, raw = str(body.get("url") or "").strip(), str(body.get("script") or "").strip()
+@app.post("/api/login")
+def login():
+    if app.config["LOCAL"]:
+        return jsonify(ok=True)
+    if missing_settings():
+        raise UserError("Vercel 설정이 아직 끝나지 않았습니다.")
+    given = str(body_json().get("password") or "")
+    if not hmac.compare_digest(given.encode(), os.environ["APP_PASSWORD"].encode()):
+        time.sleep(1)
+        raise UserError("비밀번호가 맞지 않습니다.")
+    r = jsonify(ok=True)
+    r.set_cookie(COOKIE, login_token(), max_age=30 * 86400, httponly=True, secure=True, samesite="Strict")
+    return r
+
+
+@app.post("/api/prepare")
+def prepare():
+    data = body_json()
+    url, raw = str(data.get("url") or "").strip(), str(data.get("script") or "").strip()
     if not url and not raw:
-        raise UserError("유튜브 링크나 스크립트 중 하나를 넣어 주세요.")
+        raise UserError("자막을 붙여넣어 주세요.")
     title = ""
     if url:
         vid = video_id(url)
         url = f"https://www.youtube.com/watch?v={vid}"
         raw = raw or fetch_transcript(vid)  # 붙여넣은 스크립트가 있으면 그것을 씁니다.
         title = fetch_title(vid)
-    title = title or ("제목을 가져오지 못한 영상" if url else "직접 넣은 스크립트")
-    with closing(db()) as con, con:
-        cur = con.execute(
-            "INSERT INTO items (created, url, title, raw) VALUES (?,?,?,?)",
-            (datetime.now().strftime("%Y-%m-%d %H:%M"), url, title, raw),
-        )
-        new_id = cur.lastrowid
-    return jsonify(get_item(new_id))
+    return jsonify(url=url, title=title, raw=raw)
+
+
+@app.post("/api/run/script")
+def run_script():
+    data = body_json()
+    paragraphs, parts = make_script(str(data.get("raw") or ""), body_int(data, "part"))
+    return jsonify(result=paragraphs, parts=parts)
+
+
+@app.post("/api/run/paragraphs")
+def run_paragraphs():
+    data = body_json()
+    script, part = body_script(data), body_int(data, "part")
+    parts = -(-len(script) // BATCH)
+    if part >= parts:
+        raise UserError("보낸 내용을 읽지 못했습니다.")
+    return jsonify(result=make_paragraphs(script[part * BATCH:(part + 1) * BATCH]), parts=parts)
+
+
+@app.post("/api/run/summary")
+def run_summary():
+    return jsonify(result=make_summary(body_script(body_json())), parts=1)
+
+
+# 아래 보관함 주소는 내 컴퓨터에서 켰을 때만 씁니다.
+@app.before_request
+def items_local_only():
+    if request.path.startswith("/api/items") and not app.config["LOCAL"]:
+        return jsonify(error="웹에서는 보관함을 브라우저에 저장합니다."), 404
+
+
+@app.get("/api/items")
+def list_items():
+    with closing(db()) as con:
+        rows = con.execute("SELECT id, created, url, title FROM items ORDER BY id DESC").fetchall()
+    return jsonify(items=[dict(r) for r in rows])
 
 
 @app.get("/api/items/<int:item_id>")
@@ -371,31 +477,26 @@ def read_item(item_id):
     return jsonify(get_item(item_id))
 
 
+@app.put("/api/items")
+def put_item():
+    """id가 없으면 새로 넣고, 있으면 고칩니다."""
+    d = body_json()
+    vals = [str(d.get(k) or "") for k in ("created", "url", "title", "raw")]
+    vals += [dump(d.get(k)) for k in ("script", "paragraphs", "summary")]
+    with closing(db()) as con, con:
+        if d.get("id"):
+            con.execute("UPDATE items SET created=?, url=?, title=?, raw=?, script=?, paragraphs=?, summary=? WHERE id=?", (*vals, d["id"]))
+            item_id = d["id"]
+        else:
+            item_id = con.execute("INSERT INTO items (created, url, title, raw, script, paragraphs, summary) VALUES (?,?,?,?,?,?,?)", vals).lastrowid
+    return jsonify(id=item_id)
+
+
 @app.delete("/api/items/<int:item_id>")
 def delete_item(item_id):
     with closing(db()) as con, con:
         con.execute("DELETE FROM items WHERE id=?", (item_id,))
     return jsonify(ok=True)
-
-
-@app.post("/api/items/<int:item_id>/<step>")
-def run_step(item_id, step):
-    item = get_item(item_id)
-    if step == "script":
-        script = make_script(item["raw"])
-        cols = {"script": script}
-        if not item["url"] and item["title"] == "직접 넣은 스크립트":
-            cols["title"] = script[0]["title"]
-        # 스크립트가 새로 나오면 이전 구조화는 맞지 않으므로 비웁니다.
-        save(item_id, paragraphs=None, summary=None, **cols)
-    elif step in ("paragraphs", "summary"):
-        if not item["script"]:
-            raise UserError("먼저 완전한 스크립트를 만들어 주세요.")
-        make = make_paragraphs if step == "paragraphs" else make_summary
-        save(item_id, **{step: make(item["script"])})
-    else:
-        raise UserError("알 수 없는 작업입니다.")
-    return jsonify(get_item(item_id))
 
 
 def ask_for_key():
@@ -412,6 +513,7 @@ if __name__ == "__main__":
     from waitress import serve
 
     load_env()
+    app.config["LOCAL"] = True
     if not has_key() and sys.stdin.isatty():
         ask_for_key()
     address = f"http://127.0.0.1:{PORT}"

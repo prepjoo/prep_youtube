@@ -279,8 +279,16 @@ async function start() {
   draw();
   if (s.missing.length) say('Claude API 키가 없습니다. 프로그램을 끄고 다시 켜서 키를 입력해 주세요.', true);
 }
+function showPw(on) {
+  $('pw').type = on ? 'text' : 'password';
+  $('showPw').textContent = on ? '숨기기' : '보기';
+  $('showPw').setAttribute('aria-label', on ? '비밀번호 숨기기' : '비밀번호 보기');
+}
+$('showPw').onclick = () => { showPw($('pw').type === 'password'); $('pw').focus(); };
+showPw(false);
 $('loginForm').onsubmit = async (e) => {
   e.preventDefault();
+  showPw(false);
   try { await api('login', 'POST', { password: $('pw').value }); $('pw').value = ''; say(''); await start(); }
   catch (err) { say(err.message, true); }
 };

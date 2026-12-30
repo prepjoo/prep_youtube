@@ -254,6 +254,8 @@ def ask(prompt, schema):
     except anthropic.APIConnectionError:
         raise UserError("Claude에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.")
     except anthropic.APIStatusError as e:
+        if "credit balance" in str(e.message).lower():
+            raise UserError("Claude API 크레딧이 모자랍니다. platform.claude.com의 Billing에서 충전한 뒤 ‘재실행’을 눌러 주세요.")
         raise UserError(f"Claude API 오류({e.status_code}): {e.message}")
     if msg.stop_reason == "refusal":
         raise UserError("Claude가 이 내용의 처리를 거절했습니다.")

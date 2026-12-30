@@ -63,6 +63,14 @@ class Test(unittest.TestCase):
         self.c.delete(f"/api/items/{i}", headers=H)
         self.assertEqual(self.c.get(f"/api/items/{i}").status_code, 400)
 
+    def test_low_credit(self):
+        import httpx
+        r = httpx.Response(400, request=httpx.Request("POST", "https://x"))
+        err = s.anthropic.BadRequestError("Your credit balance is too low", response=r, body=None)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), patch.object(s.anthropic, "Anthropic", side_effect=err):
+            got = self.c.post("/api/run/script", json={"raw": "글", "part": 0}, headers=H)
+        self.assertIn("충전", got.get_json()["error"])
+
     def test_bad_input(self):
         for path, data in (("script", {"raw": "글", "part": 5}), ("script", {"raw": "", "part": 0}), ("paragraphs", {"script": []}), ("summary", {"script": ["x"]}), ("script", {"part": -1})):
             self.assertEqual(self.c.post("/api/run/" + path, json=data, headers=H).status_code, 400, data)

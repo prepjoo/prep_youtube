@@ -87,5 +87,7 @@ body.locked #form,body.locked #tabs,body.locked #app,body.locked .top .acts{disp
 #login,#setup{padding:40px clamp(16px,3vw,40px)}
 #login form{max-width:520px;margin:0}
 #login input{border:1px solid #b9c3ea}
+.pwbox{position:relative}.pwbox input{padding-right:84px}
+#showPw{position:absolute;right:4px;top:4px;width:72px;border:0;background:#eef1fc;color:var(--blue);font-weight:600;font-size:15px}
 #setup li{margin:8px 0}
 #rename{padding:0 12px;border:1px solid var(--line);background:#fff;font-size:15px;flex:none}

@@ -64,9 +64,8 @@ class Test(unittest.TestCase):
         self.assertEqual(self.c.get(f"/api/items/{i}").status_code, 400)
 
     def test_low_credit(self):
-        import httpx
-        r = httpx.Response(400, request=httpx.Request("POST", "https://x"))
-        err = s.anthropic.BadRequestError("Your credit balance is too low", response=r, body=None)
+        err = s.anthropic.BadRequestError.__new__(s.anthropic.BadRequestError)
+        err.message, err.status_code = "Your credit balance is too low", 400
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}), patch.object(s.anthropic, "Anthropic", side_effect=err):
             got = self.c.post("/api/run/script", json={"raw": "글", "part": 0}, headers=H)
         self.assertIn("충전", got.get_json()["error"])
